@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -83,3 +84,82 @@ class Submission(BaseModel):
                 + ", ".join(unknown)
             )
         return self
+
+
+class ReviewedVariable(BaseModel):
+    """One variable a publish ticket intends to write.
+
+    ``live`` is the variable's *live* definition on the Deployment as the
+    reviewer saw it — an env entry without its name, e.g. ``{"value": "info"}``
+    or ``{"valueFrom": {...}}``.  ``null`` means the reviewer verified the
+    variable does **not** exist on the live container.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(description="Name of the env variable to publish")
+    live: dict[str, Any] | None = Field(
+        description=(
+            "Live env definition seen at review time (entry without its "
+            "name), or null when the variable does not exist live"
+        )
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _validate_identifier(value, "variable name", 255)
+
+    @field_validator("live")
+    @classmethod
+    def _validate_live(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None and "name" in value:
+            raise ValueError(
+                "live definition must not repeat the variable name; "
+                "it belongs in the name field"
+            )
+        return value
+
+
+class TicketRequest(BaseModel):
+    """A publish ticket (单) submitted by the release publisher.
+
+    The ticket carries no values: the values to write are the container's
+    rehearsal-effective env literals, pinned when the ticket is first
+    accepted.  ``variables`` lists every variable to write together with the
+    live definition the reviewer signed off; if any of them no longer matches
+    live, the whole ticket is rejected and nothing is written.
+
+    Resending the same ``ticket_no`` with the identical body is the retry /
+    idempotency mechanism.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticket_no: str = Field(description="Unique ticket number (单号)")
+    deployment: str = DEFAULT_DEPLOYMENT
+    container: str = DEFAULT_CONTAINER
+    variables: list[ReviewedVariable] = Field(
+        min_length=1,
+        description="Variables to write, each with its reviewed live definition",
+    )
+
+    @field_validator("ticket_no")
+    @classmethod
+    def _validate_ticket_no(cls, value: str) -> str:
+        return _validate_identifier(value, "ticket_no", 128)
+
+    @field_validator("deployment", "container")
+    @classmethod
+    def _validate_target(cls, value: str, info) -> str:
+        return _validate_identifier(value, info.field_name, 253)
+
+    @field_validator("variables")
+    @classmethod
+    def _validate_unique_names(
+        cls, value: list[ReviewedVariable]
+    ) -> list[ReviewedVariable]:
+        names = [variable.name for variable in value]
+        if len(set(names)) != len(names):
+            raise ValueError("variables must not contain duplicate names")
+        return value

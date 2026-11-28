@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    DB_PATH=/data/env.db
+    DB_PATH=/data/env.db \
+    STUB_DB_PATH=/data/k8s_stub.db
 
 WORKDIR /srv
 

@@ -6,6 +6,7 @@ services:
       - "8000:8000"
     environment:
       DB_PATH: /data/env.db
+      STUB_DB_PATH: /data/k8s_stub.db
     volumes:
       - env-data:/data
     restart: unless-stopped

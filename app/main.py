@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -16,7 +18,14 @@ from app.db import (
     utcnow,
 )
 from app.engine import Change, Conflict, Plan, compute_plan
-from app.models import DEFAULT_CONTAINER, DEFAULT_DEPLOYMENT, Submission
+from app.models import (
+    DEFAULT_CONTAINER,
+    DEFAULT_DEPLOYMENT,
+    Submission,
+    TicketRequest,
+)
+from app.publish import Publisher
+from app.stub import StubService, create_stub_router
 
 
 def _change_payload(change: Change) -> dict[str, Any]:
@@ -75,11 +84,25 @@ def _conflict_response(plan: Plan, preview_id: str | None = None) -> JSONRespons
     return JSONResponse(status_code=409, content=body)
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
-    database = Database(db_path or DEFAULT_DB_PATH)
+def _default_stub_db_path(db_path: str) -> str:
+    configured = os.environ.get("STUB_DB_PATH")
+    if configured:
+        return configured
+    if db_path == ":memory:":
+        return ":memory:"
+    return str(Path(db_path).with_name("k8s_stub.db"))
 
-    app = FastAPI(title="Env Ownership Rehearsal API", version="1.0.0")
+
+def create_app(db_path: str | None = None, stub_db_path: str | None = None) -> FastAPI:
+    database = Database(db_path or DEFAULT_DB_PATH)
+    stub = StubService(stub_db_path or _default_stub_db_path(database.path))
+    publisher = Publisher(database, stub)
+
+    app = FastAPI(title="Env Ownership Rehearsal API", version="1.1.0")
     app.state.db = database
+    app.state.stub = stub
+    app.state.publisher = publisher
+    app.include_router(create_stub_router(stub))
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -255,6 +278,33 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (preview_id,),
             )
         return {"preview_id": preview_id, "status": "cancelled"}
+
+    # ------------------------------------------------------------------
+    # Publishing rehearsed env to the Kubernetes API stand-in
+    # ------------------------------------------------------------------
+    @app.post("/tickets")
+    def submit_ticket(ticket: TicketRequest) -> Any:
+        """Submit or resend a publish ticket (单).
+
+        First acceptance pins the container's rehearsal-effective env
+        literals; every (re)attempt writes those pinned values for the
+        listed variables, provided their live definitions still match what
+        the reviewer saw.  Resending an applied ticket returns the original
+        receipt without writing again.
+        """
+        status, body = publisher.submit(ticket)
+        return JSONResponse(status_code=status, content=body)
+
+    @app.get("/tickets")
+    def list_tickets(deployment: str | None = Query(None)) -> dict[str, Any]:
+        return {"items": publisher.list(deployment)}
+
+    @app.get("/tickets/{ticket_no}")
+    def get_ticket(ticket_no: str) -> Any:
+        payload = publisher.get(ticket_no)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="ticket not found")
+        return payload
 
     return app
 

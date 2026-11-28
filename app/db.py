@@ -54,6 +54,22 @@ CREATE TABLE IF NOT EXISTS previews (
     created_at   TEXT NOT NULL,
     confirmed_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS tickets (
+    ticket_no       TEXT PRIMARY KEY,
+    deployment      TEXT NOT NULL,
+    container       TEXT NOT NULL,
+    request_json    TEXT NOT NULL,
+    pinned_env_json TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    receipt_json    TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    applied_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tickets_deployment_status
+    ON tickets (deployment, status);
 """
 
 
@@ -247,6 +263,129 @@ class Database:
         )
         if cursor.rowcount != 1:
             raise PreviewAlreadyResolved(preview_id)
+
+    # ------------------------------------------------------------------
+    # Publish tickets
+    # ------------------------------------------------------------------
+    def insert_ticket(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ticket_no: str,
+        deployment: str,
+        container: str,
+        request_json: str,
+        pinned_env: dict[str, str],
+        created_at: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO tickets
+                (ticket_no, deployment, container, request_json,
+                 pinned_env_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                ticket_no,
+                deployment,
+                container,
+                request_json,
+                json.dumps(pinned_env, sort_keys=True),
+                created_at,
+                created_at,
+            ),
+        )
+
+    def get_ticket(
+        self, conn: sqlite3.Connection, ticket_no: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM tickets WHERE ticket_no = ?", (ticket_no,)
+        ).fetchone()
+
+    def get_ticket_readonly(self, ticket_no: str) -> sqlite3.Row | None:
+        with self.read() as conn:
+            return self.get_ticket(conn, ticket_no)
+
+    def list_tickets(self, deployment: str | None = None) -> list[sqlite3.Row]:
+        with self.read() as conn:
+            if deployment is None:
+                return conn.execute(
+                    "SELECT * FROM tickets ORDER BY created_at, ticket_no"
+                ).fetchall()
+            return conn.execute(
+                """
+                SELECT * FROM tickets WHERE deployment = ?
+                ORDER BY created_at, ticket_no
+                """,
+                (deployment,),
+            ).fetchall()
+
+    def find_unknown_ticket(
+        self, conn: sqlite3.Connection, deployment: str
+    ) -> sqlite3.Row | None:
+        """A ticket on this deployment whose write outcome is unknown."""
+        return conn.execute(
+            """
+            SELECT * FROM tickets
+            WHERE deployment = ? AND status = 'unknown'
+            ORDER BY created_at
+            LIMIT 1
+            """,
+            (deployment,),
+        ).fetchone()
+
+    def mark_unknown(self, ticket_no: str, updated_at: str) -> str:
+        """Record that a write's outcome is unknown.
+
+        Never overrides a concurrently stored receipt; returns the status
+        the ticket is actually in afterwards.
+        """
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE tickets SET status = 'unknown', updated_at = ?
+                WHERE ticket_no = ? AND status = 'pending'
+                """,
+                (updated_at, ticket_no),
+            )
+            row = self.get_ticket(conn, ticket_no)
+            return row["status"]
+
+    def mark_pending_if_unknown(self, ticket_no: str, updated_at: str) -> None:
+        """Resolve an unknown ticket back to pending (e.g. live state now
+        provably contradicts the ticket, so nothing of ours is in doubt)."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE tickets SET status = 'pending', updated_at = ?
+                WHERE ticket_no = ? AND status = 'unknown'
+                """,
+                (updated_at, ticket_no),
+            )
+
+    def store_receipt(
+        self, ticket_no: str, receipt: dict, applied_at: str, updated_at: str
+    ) -> dict:
+        """Mark the ticket applied and store its receipt.
+
+        Concurrent attempts may race to here; the first stored receipt wins
+        and is the one every caller gets back, so the receipt a resend
+        returns is always the original one.
+        """
+        receipt_json = json.dumps(receipt, sort_keys=True)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE tickets
+                SET status = 'applied', receipt_json = ?,
+                    applied_at = ?, updated_at = ?
+                WHERE ticket_no = ? AND status != 'applied'
+                """,
+                (receipt_json, applied_at, updated_at, ticket_no),
+            )
+            row = self.get_ticket(conn, ticket_no)
+            return json.loads(row["receipt_json"])
 
 
 class PreviewAlreadyResolved(Exception):
